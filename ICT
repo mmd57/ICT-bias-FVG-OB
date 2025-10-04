@@ -1,0 +1,261 @@
+//@version=5
+indicator("ICT Bias + OB + FVG — Last-N FVG + 2-touch removal (fixed-final2)", overlay=true, max_boxes_count=500, max_labels_count=500, max_lines_count=500)
+
+// ========================= Inputs =========================
+length   = input.int(10, 'Swing Lookback', minval=3)
+max_keep = input.int(10, "Max FVG to keep (last N)", minval=1, maxval=100)
+
+bullCss = input.color(color.new(#2157f3, 80), 'Bullish OB')
+bearCss = input.color(color.new(#ff5d00, 80), 'Bearish OB')
+fvgBull = input.color(color.green, "Bullish FVG Line")
+fvgBear = input.color(color.red, "Bearish FVG Line")
+
+// ----- ICT Daily Bias inputs -----
+show_labels = input.bool(true, "Show Labels")
+show_line = input.bool(true, "Show Liquidity Line")
+extend_line = input.bool(true, "Extend Line Right")
+line_length = input.int(500, "Line Length (bars)", minval=1)
+show_prev_HL = input.bool(true, "Show Prev-Day H/L")
+shade_bg = input.bool(true, "Shade Background")
+cont_color = input.color(color.new(color.green, 0), "Continuation Color")
+rev_color = input.color(color.new(color.red, 0), "Reversal Color")
+
+// ========================= Types =========================
+type ob
+    float top = na
+    float btm = na
+    int loc = na
+    bool breaker = false
+    bool consumed = false
+    int touches = 0
+
+type fvg
+    float y1 = na
+    float y2 = na
+    int loc = na
+    line l1 = na
+    line l2 = na
+    color col = na
+    bool consumed = false
+    int touches = 0
+
+type swing
+    float y = na
+    int x = na
+    bool crossed = false
+
+// ========================= Helpers =========================
+notransp(css) =>
+    color.rgb(color.r(css), color.g(css), color.b(css))
+
+// ========================= Display OB (safe vs buffer limit) =========================
+display_ob(_id, _css) =>
+    if not na(_id)
+        if not na(_id.loc) and (bar_index - _id.loc) <= 2720
+            bgcolor_val = _id.consumed ? color.new(_css, 85) : _css
+            border_col  = _id.consumed ? color.new(_css, 70) : notransp(_css)
+            border_st   = _id.consumed ? line.style_dashed : line.style_solid
+            if not _id.breaker
+                // single-line call with correct argument names to avoid syntax/break issues
+                box.new(left=_id.loc, top=_id.top, right=bar_index, bottom=_id.btm, xloc=xloc.bar_index, extend=extend.right, bgcolor=bgcolor_val, border_color=border_col, border_style=border_st)
+
+// ========================= Swings (robust for early bars) =========================
+swings(len) =>
+    var int os = 0
+    var swing top = swing.new(na, na)
+    var swing btm = swing.new(na, na)
+    if bar_index >= len
+        upper = ta.highest(high, len)
+        lower = ta.lowest(low, len)
+        os := high[len] > upper ? 0 : low[len] < lower ? 1 : os
+        if os == 0 and os[1] != 0
+            top := swing.new(high[len], bar_index[len])
+        if os == 1 and os[1] != 1
+            btm := swing.new(low[len], bar_index[len])
+    [top, btm]
+
+// ========================= ICT Daily Bias =========================
+dH = request.security(syminfo.tickerid, "D", high, lookahead=barmerge.lookahead_off)
+dL = request.security(syminfo.tickerid, "D", low, lookahead=barmerge.lookahead_off)
+dC = request.security(syminfo.tickerid, "D", close, lookahead=barmerge.lookahead_off)
+lastH = dH[1]
+lastL = dL[1]
+lastC = dC[1]
+prevH = dH[2]
+prevL = dL[2]
+has_prev = not na(lastH) and not na(prevH) and not na(lastC)
+sweptPrevHigh = has_prev and (lastH > prevH)
+continuationSig = has_prev and sweptPrevHigh and (lastC > prevH)
+reversalSig = has_prev and sweptPrevHigh and (lastC < prevH)
+isNewDay = ta.change(time("D")) != 0
+
+var line liquidityLine = na
+var label liquidityLabel = na
+var int biasState = 0
+
+if isNewDay and has_prev
+    if not na(liquidityLine)
+        line.delete(liquidityLine)
+        liquidityLine := na
+    if not na(liquidityLabel)
+        label.delete(liquidityLabel)
+        liquidityLabel := na
+    if continuationSig
+        biasState := 1
+        float price = lastH
+        if show_line
+            liquidityLine := line.new(bar_index, price, bar_index + line_length, price, xloc=xloc.bar_index, extend=extend.right, color=cont_color, width=2)
+        if show_labels
+            liquidityLabel := label.new(bar_index, price, "Continuation\nNext liquidity = PrevDay HIGH\n" + str.tostring(price, format.mintick), xloc=xloc.bar_index, yloc=yloc.price, style=label.style_label_down, color=cont_color, textcolor=color.white)
+    else if reversalSig
+        biasState := -1
+        float price = lastL
+        if show_line
+            liquidityLine := line.new(bar_index, price, bar_index + line_length, price, xloc=xloc.bar_index, extend=extend.right, color=rev_color, width=2)
+        if show_labels
+            liquidityLabel := label.new(bar_index, price, "Reversal\nNext liquidity = PrevDay LOW\n" + str.tostring(price, format.mintick), xloc=xloc.bar_index, yloc=yloc.price, style=label.style_label_up, color=rev_color, textcolor=color.white)
+    else
+        biasState := 0
+
+plot(show_prev_HL ? lastH : na, title="Prev Day High (ref)", color=color.new(color.gray, 70), linewidth=1)
+plot(show_prev_HL ? lastL : na, title="Prev Day Low (ref)", color=color.new(color.gray, 70), linewidth=1)
+bgcolor(shade_bg ? (biasState == 1 ? color.new(cont_color, 90) : biasState == -1 ? color.new(rev_color, 90) : na) : na)
+alertcondition(isNewDay and continuationSig, title="ICT Continuation", message="Continuation bias: next-day liquidity = PrevDay HIGH.")
+alertcondition(isNewDay and reversalSig, title="ICT Reversal", message="Reversal bias: next-day liquidity = PrevDay LOW.")
+
+// ========================= OB + FVG Logic =========================
+[top, btm] = swings(length)
+maxp = high
+minp = low
+var ob[] bullish_ob = array.new<ob>()
+var ob[] bearish_ob = array.new<ob>()
+var fvg[] fvgs = array.new<fvg>()
+
+// ========================= OB detection =========================
+bullishCondition = (not na(top.y)) and (close > top.y) and (not top.crossed)
+if bullishCondition
+    top.crossed := true
+    float minima = minp[1]
+    float maxima = maxp[1]
+    int loc = bar_index[1]
+    int lenRange = (bar_index - top.x) - 1
+    if lenRange > 0
+        for ii = 1 to lenRange
+            minima := math.min(minp[ii], minima)
+            maxima := minima == minp[ii] ? maxp[ii] : maxima
+            loc := minima == minp[ii] ? bar_index[ii] : loc
+    array.unshift(bullish_ob, ob.new(maxima, minima, loc))
+
+bearishCondition = (not na(btm.y)) and (close < btm.y) and (not btm.crossed)
+if bearishCondition
+    btm.crossed := true
+    float minima2 = minp[1]
+    float maxima2 = maxp[1]
+    int loc2 = bar_index[1]
+    int lenRange2 = (bar_index - btm.x) - 1
+    if lenRange2 > 0
+        for ii = 1 to lenRange2
+            maxima2 := math.max(maxp[ii], maxima2)
+            minima2 := maxima2 == maxp[ii] ? minp[ii] : minima2
+            loc2 := maxima2 == maxp[ii] ? bar_index[ii] : loc2
+    array.unshift(bearish_ob, ob.new(maxima2, minima2, loc2))
+
+// ========================= FVG Creation immediately after OB (horizontal lines only) =========================
+var bool obJustFormed = false
+if bullishCondition or bearishCondition
+    obJustFormed := true
+
+if obJustFormed and bar_index > 2
+    if low > high[2]   // bullish gap
+        lTop = line.new(bar_index[2], high[2], bar_index, high[2], xloc=xloc.bar_index, extend=extend.right, color=fvgBull, width=2)
+        lBot = line.new(bar_index[2], low, bar_index, low, xloc=xloc.bar_index, extend=extend.right, color=fvgBull, width=2)
+        array.unshift(fvgs, fvg.new(high[2], low, bar_index[2], lTop, lBot, fvgBull, false))
+    else if high < low[2]  // bearish gap
+        lTop = line.new(bar_index[2], high, bar_index, high, xloc=xloc.bar_index, extend=extend.right, color=fvgBear, width=2)
+        lBot = line.new(bar_index[2], low[2], bar_index, low[2], xloc=xloc.bar_index, extend=extend.right, color=fvgBear, width=2)
+        array.unshift(fvgs, fvg.new(high, low[2], bar_index[2], lTop, lBot, fvgBear, false))
+    obJustFormed := false
+
+// ========================= Mark consumed FVGs and handle 2-touch removal =========================
+idx = array.size(fvgs) - 1
+while idx >= 0
+    f = array.get(fvgs, idx)
+    if not na(f)
+        if not na(f.loc) and bar_index > f.loc
+            yLow = math.min(f.y1, f.y2)
+            yHigh = math.max(f.y1, f.y2)
+            if (close >= yLow) and (close <= yHigh)
+                f.touches := f.touches + 1
+                if f.touches == 1
+                    f.consumed := true
+                    if not na(f.l1)
+                        line.set_style(f.l1, line.style_dashed)
+                        line.set_color(f.l1, color.new(f.col, 60))
+                    if not na(f.l2)
+                        line.set_style(f.l2, line.style_dashed)
+                        line.set_color(f.l2, color.new(f.col, 60))
+                    array.set(fvgs, idx, f)
+                else
+                    if not na(f.l1)
+                        line.delete(f.l1)
+                    if not na(f.l2)
+                        line.delete(f.l2)
+                    array.remove(fvgs, idx)
+    idx := idx - 1
+
+// ========================= Limit FVG count to last N (max_keep) =========================
+while array.size(fvgs) > max_keep
+    old = array.pop(fvgs)
+    if not na(old)
+        if not na(old.l1)
+            line.delete(old.l1)
+        if not na(old.l2)
+            line.delete(old.l2)
+
+// ========================= OB Consumption (iterate backwards using while) =========================
+// bullish OBs
+iB = array.size(bullish_ob) - 1
+while iB >= 0
+    o = array.get(bullish_ob, iB)
+    if not na(o)
+        if not na(o.loc) and bar_index > o.loc
+            if (high >= o.btm) and (low <= o.top)
+                o.touches := o.touches + 1
+                if o.touches == 1
+                    o.consumed := true
+                    array.set(bullish_ob, iB, o)
+                else
+                    array.remove(bullish_ob, iB)
+    iB := iB - 1
+
+// bearish OBs
+iS = array.size(bearish_ob) - 1
+while iS >= 0
+    o2 = array.get(bearish_ob, iS)
+    if not na(o2)
+        if not na(o2.loc) and bar_index > o2.loc
+            if (high >= o2.btm) and (low <= o2.top)
+                o2.touches := o2.touches + 1
+                if o2.touches == 1
+                    o2.consumed := true
+                    array.set(bearish_ob, iS, o2)
+                else
+                    array.remove(bearish_ob, iS)
+    iS := iS - 1
+
+// ========================= Draw OB boxes on last bar only to avoid clutter =========================
+if barstate.islast
+    // bullish OBs (show up to 3 most recent)
+    if array.size(bullish_ob) > 0
+        int mxB = math.min(2, array.size(bullish_ob) - 1)
+        for ii = 0 to mxB
+            obItem = array.get(bullish_ob, ii)
+            if not na(obItem)
+                display_ob(obItem, bullCss)
+    // bearish OBs (show up to 3 most recent)
+    if array.size(bearish_ob) > 0
+        int mxS = math.min(2, array.size(bearish_ob) - 1)
+        for ii = 0 to mxS
+            obItem2 = array.get(bearish_ob, ii)
+            if not na(obItem2)
+                display_ob(obItem2, bearCss)
